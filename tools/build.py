@@ -19,6 +19,7 @@ def main():
     subprocess.run([
         sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean", "--onefile",
         "--windowed", "--name", "CodexUsage", "--icon", str(icon),
+        "--add-data", f"{ROOT / 'claude-status.ps1'};.",
         "--exclude-module", "numpy", "--exclude-module", "matplotlib",
         "--exclude-module", "pandas", "--exclude-module", "scipy",
         str(ROOT / "app.py"),

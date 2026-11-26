@@ -5,6 +5,42 @@ from ctypes import wintypes
 import threading
 
 
+def monitor_work_area(x=0, y=0):
+    """Return the nearest monitor's usable bounds, excluding the taskbar."""
+    class MonitorInfo(ctypes.Structure):
+        _fields_ = [("cbSize", wintypes.DWORD), ("rcMonitor", wintypes.RECT),
+                    ("rcWork", wintypes.RECT), ("dwFlags", wintypes.DWORD)]
+
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    user32.MonitorFromPoint.argtypes = [wintypes.POINT, wintypes.DWORD]
+    user32.MonitorFromPoint.restype = wintypes.HANDLE
+    user32.GetMonitorInfoW.argtypes = [wintypes.HANDLE, ctypes.POINTER(MonitorInfo)]
+    user32.GetMonitorInfoW.restype = wintypes.BOOL
+    monitor = user32.MonitorFromPoint(wintypes.POINT(x, y), 2)  # MONITOR_DEFAULTTONEAREST
+    info = MonitorInfo()
+    info.cbSize = ctypes.sizeof(info)
+    if not user32.GetMonitorInfoW(monitor, ctypes.byref(info)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    area = info.rcWork
+    return area.left, area.top, area.right, area.bottom
+
+
+def window_frame_size(root):
+    """Measure native decorations, including while the Tk window is withdrawn."""
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    user32.GetParent.argtypes = [wintypes.HWND]
+    user32.GetParent.restype = wintypes.HWND
+    user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+    user32.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+    hwnd = user32.GetParent(root.winfo_id()) or root.winfo_id()
+    outer, client = wintypes.RECT(), wintypes.RECT()
+    if not (user32.GetWindowRect(hwnd, ctypes.byref(outer))
+            and user32.GetClientRect(hwnd, ctypes.byref(client))):
+        raise ctypes.WinError(ctypes.get_last_error())
+    return (max(0, outer.right - outer.left - (client.right - client.left)),
+            max(0, outer.bottom - outer.top - (client.bottom - client.top)))
+
+
 def taskbar_window(root):
     root.update_idletasks()
     user32 = ctypes.WinDLL("user32", use_last_error=True)

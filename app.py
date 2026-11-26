@@ -16,7 +16,7 @@ import sys
 import threading
 import time
 import tkinter as tk
-from tkinter import messagebox
+from tkinter import messagebox, simpledialog
 import webbrowser
 import winreg
 
@@ -26,7 +26,8 @@ import pystray
 from codex_client import CodexConnection, USAGE_URL
 from errors import ConnectionProblem
 from usage import Usage, parse_usage
-from windows_integration import RestoreHotkey, taskbar_window
+import claude_usage
+from windows_integration import RestoreHotkey, monitor_work_area, taskbar_window, window_frame_size
 
 
 APP_NAME = "Codex Usage"
@@ -73,7 +74,7 @@ def set_startup(enabled):
 
 
 def load_config():
-    defaults = {"topmost": True, "interval": 60, "x": None, "y": None, "connected": False, "layout": "vertical"}
+    defaults = {"topmost": True, "interval": 60, "x": None, "y": None, "connected": False, "layout": "vertical", "provider": "codex", "claude_manual_resets": None}
     try:
         data = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
         if isinstance(data, dict):
@@ -86,6 +87,11 @@ def load_config():
         defaults["layout"] = "vertical"
     defaults["topmost"] = defaults["topmost"] is True
     defaults["connected"] = defaults["connected"] is True
+    if defaults["provider"] not in ("codex", "claude"):
+        defaults["provider"] = "codex"
+    n = defaults["claude_manual_resets"]
+    if type(n) is not int or not 0 <= n <= 9999:
+        defaults["claude_manual_resets"] = None
     return defaults
 
 
@@ -159,7 +165,7 @@ def reset_label(timestamp):
 
 
 class UsageCard:
-    def __init__(self, app, parent, title):
+    def __init__(self, app, parent, title, column=None):
         self.app = app
         self.window = None
         self.title = title
@@ -171,7 +177,10 @@ class UsageCard:
         self.bar.bind("<Configure>", lambda _: self.draw())
         self.info = app.label(self.frame, "使用量：未取得", bg=PANEL, fg=MUTED, size=9)
         self.reset = app.label(self.frame, "回復時刻：未取得", bg=PANEL, fg=MUTED, size=9)
-        self.layout_vertical()
+        if column is None:
+            self.layout_vertical()
+        else:
+            self.layout_horizontal(column)
 
     def layout_vertical(self):
         self.frame.pack(fill="x", pady=(0, self.app.px(9)))
@@ -182,24 +191,24 @@ class UsageCard:
         self.info.pack(anchor="w")
         self.reset.pack(anchor="w", pady=(self.app.px(2), 0))
 
-    def layout_horizontal(self, parent, padx):
-        self.frame.configure(padx=self.app.px(8), pady=0)
-        self.frame.pack(side="left", fill="y", padx=padx)
+    def layout_horizontal(self, column):
+        self.frame.configure(padx=self.app.px(16), pady=0)
+        self.frame.grid(row=0, column=column, sticky="nsew", padx=(0, self.app.px(10)))
         self.row.pack(fill="x")
-        self.title_label.configure(font=("Yu Gothic UI", 8))
+        self.title_label.configure(text=f"{self.title} · 残り", font=("Yu Gothic UI", 11))
         self.title_label.pack(side="left")
-        self.value.configure(font=("Yu Gothic UI", 14, "bold"))
+        self.value.configure(font=("Yu Gothic UI", 28, "bold"))
         self.value.pack(side="right")
-        self.bar.configure(height=self.app.px(3))
+        self.bar.configure(height=self.app.px(8))
         self.bar.pack(fill="x", pady=(self.app.px(2), self.app.px(2)))
-        self.info.configure(font=("Yu Gothic UI", 7))
+        self.info.configure(font=("Yu Gothic UI", 10))
         self.info.pack(anchor="w")
-        self.reset.configure(font=("Yu Gothic UI", 7))
-        self.reset.pack(anchor="w")
+        self.reset.configure(font=("Yu Gothic UI", 10), fg=TEXT)
+        self.reset.pack(anchor="w", pady=(self.app.px(1), 0))
 
     def draw(self):
         width = self.bar.winfo_width()
-        height = self.app.px(6)
+        height = self.bar.winfo_height()
         self.bar.delete("all")
         self.bar.create_rectangle(0, 0, width, height, fill="#2b394c", outline="")
         if self.window is not None:
@@ -223,6 +232,9 @@ class Application:
         self.smoke_test = smoke_test
         self.config = load_config()
         self.snapshot: Usage | None = None
+        self.claude_snapshot = None
+        self.claude_check = 0
+        self.claude_error = ""
         self.error = ""
         self.tray = None
         self.hotkey = None
@@ -269,7 +281,7 @@ class Application:
             self.hotkey = RestoreHotkey(lambda: self.actions.put("show"))
             self.worker_thread = threading.Thread(target=self.worker, name="usage-reader", daemon=True)
             self.worker_thread.start()
-            if not self.config["connected"] and not startup:
+            if not self.is_claude and not self.config["connected"] and not startup:
                 self.connect()
 
     def px(self, n):
@@ -285,23 +297,46 @@ class Application:
                          relief="flat", borderwidth=0, cursor="hand2",
                          padx=self.px(10), pady=self.px(5), font=("Yu Gothic UI", 9))
 
+    @property
+    def is_claude(self):
+        return self.config.get("provider") == "claude"
+
+    def provider_button(self, parent):
+        return self.button(parent, "Codexへ" if self.is_claude else "Claudeへ", self.switch_provider)
+
+    def switch_provider(self):
+        self.config["provider"] = "codex" if self.is_claude else "claude"
+        self.claude_check = 0
+        self.build_ui()
+        self.position()
+        self.persist()
+        self.wake.set()
+        if self.tray:
+            self.tray.title = "Claude" if self.is_claude else "Codex"
+
+    def open_usage_page(self):
+        webbrowser.open(claude_usage.USAGE_URL if self.is_claude else USAGE_URL)
+
     def build_ui(self):
+        self.root.title("Claude Usage" if self.is_claude else APP_NAME)
         if getattr(self, "_outer", None) is not None:
             self._outer.destroy()
         outer = tk.Frame(self.root, bg=BG, highlightbackground="#344055", highlightthickness=1)
         outer.pack(fill="both")
         self._outer = outer
         is_horiz = self.config.get("layout", "vertical") != "vertical"
-        header = tk.Frame(outer, bg=BG, padx=self.px(16), pady=self.px(4 if is_horiz else 12))
-        header.pack(fill="x")
-        title = self.label(header, "◉  CODEX USAGE", size=11, bold=True)
-        title.pack(side="left")
-        for widget in (header, title):
-            widget.bind("<ButtonPress-1>", self.drag_start)
-            widget.bind("<B1-Motion>", self.drag_move)
-            widget.bind("<ButtonRelease-1>", self.drag_end)
-        self.button(header, "—", self.minimize).pack(side="right")
-        self.button(header, "⋯", self.popup_menu).pack(side="right", padx=(0, self.px(5)))
+        if not is_horiz:
+            header = tk.Frame(outer, bg=BG, padx=self.px(16), pady=self.px(12))
+            header.pack(fill="x")
+            title = self.label(header, "◉  CLAUDE USAGE" if self.is_claude else "◉  CODEX USAGE", size=11, bold=True)
+            title.pack(side="left")
+            for widget in (header, title):
+                widget.bind("<ButtonPress-1>", self.drag_start)
+                widget.bind("<B1-Motion>", self.drag_move)
+                widget.bind("<ButtonRelease-1>", self.drag_end)
+            self.button(header, "—", self.minimize).pack(side="right")
+            self.button(header, "⋯", self.popup_menu).pack(side="right", padx=(0, self.px(5)))
+            self.provider_button(header).pack(side="right", padx=self.px(5))
         body = tk.Frame(outer, bg=BG, padx=self.px(16))
         body.pack(fill="both", expand=True)
         self._body = body
@@ -315,6 +350,13 @@ class Application:
         self.label(body, "利用枠の残量", fg=MUTED, size=9).pack(anchor="w", pady=(0, self.px(8)))
         self.five = UsageCard(self, body, "5時間枠")
         self.weekly = UsageCard(self, body, "1週間枠")
+        if self.is_claude:
+            self.build_claude_tickets(body, horizontal=False)
+        else:
+            self.build_vertical_tickets(body)
+        self.build_vertical_footer(body)
+
+    def build_vertical_tickets(self, body):
         tickets = tk.Frame(body, bg=PANEL, padx=self.px(15), pady=self.px(10))
         tickets.pack(fill="x")
         ticket_row = tk.Frame(tickets, bg=PANEL)
@@ -324,6 +366,8 @@ class Application:
         self.ticket_value.pack(side="right")
         self.expiry = self.label(tickets, "残数：未取得", bg=PANEL, fg=MUTED, size=9)
         self.expiry.pack(anchor="w", pady=(self.px(3), 0))
+
+    def build_vertical_footer(self, body):
         self.status = self.label(body, "接続を準備しています…", size=9, fg=MUTED,
                                  wraplength=self.px(300), justify="left", anchor="w", height=2)
         self.status.pack(fill="x", pady=(self.px(10), self.px(3)))
@@ -331,68 +375,121 @@ class Application:
         self.updated.pack(anchor="w", pady=(0, self.px(9)))
         controls = tk.Frame(body, bg=BG)
         controls.pack(fill="x", pady=(0, self.px(14)))
-        self.login_button = self.button(controls, "接続 / ログイン", self.connect)
+        self.login_button = self.button(controls, "Claude連携" if self.is_claude else "接続 / ログイン", self.connect)
         self.login_button.pack(side="left")
         self.button(controls, "更新", self.refresh).pack(side="right")
-        self.button(controls, "使用状況 ↗", lambda: webbrowser.open(USAGE_URL)).pack(
+        self.button(controls, "使用状況 ↗", self.open_usage_page).pack(
             side="right", padx=self.px(6))
 
     def build_horizontal(self, body):
         cards = tk.Frame(body, bg=BG)
         cards.pack(fill="x")
-        self.five = UsageCard(self, cards, "5時間枠")
-        self.five.layout_horizontal(cards, padx=(0, self.px(4)))
-        self.weekly = UsageCard(self, cards, "1週間枠")
-        self.weekly.layout_horizontal(cards, padx=(0, self.px(4)))
-        tickets = tk.Frame(cards, bg=PANEL, padx=self.px(6), pady=0)
-        tickets.pack(side="left", fill="y")
+        for column in range(3):
+            cards.columnconfigure(column, weight=1, uniform="cards")
+        self.five = UsageCard(self, cards, "5時間枠", column=0)
+        self.weekly = UsageCard(self, cards, "1週間枠", column=1)
+        if self.is_claude:
+            self.build_claude_tickets(cards, horizontal=True)
+        else:
+            self.build_horizontal_tickets(cards)
+        self.build_horizontal_footer(body)
+
+    def build_claude_tickets(self, parent, *, horizontal):
+        panel = tk.Frame(parent, bg=PANEL, padx=self.px(15), pady=self.px(0 if horizontal else 8))
+        if horizontal:
+            panel.grid(row=0, column=2, sticky="nsew")
+        else:
+            panel.pack(fill="x")
+        row = tk.Frame(panel, bg=PANEL)
+        row.pack(fill="x")
+        self.label(row, "無料リセット権", bg=PANEL, fg=MUTED).pack(side="left")
+        self.claude_reset_value = self.label(row, self.claude_reset_text(), bg=PANEL,
+                                            size=28 if horizontal else 19, bold=True)
+        self.claude_reset_value.pack(side="right")
+        details = tk.Frame(panel, bg=PANEL)
+        details.pack(fill="x")
+        self.label(details, "残数（手動記録）", bg=PANEL, fg=MUTED, size=10).pack(side="left")
+        self.button(details, "編集", self.edit_claude_resets).pack(side="right")
+
+    def claude_reset_text(self):
+        n = self.config.get("claude_manual_resets")
+        return "—" if n is None else f"{n} 回"
+
+    def edit_claude_resets(self):
+        current = self.config.get("claude_manual_resets")
+        text = simpledialog.askstring("Claudeの無料リセット権", "確認した残数を入力してください（0～9999）。\n空欄で未登録に戻せます。",
+                                      initialvalue="" if current is None else str(current), parent=self.root)
+        if text is None:
+            return
+        text = text.strip()
+        if text and (not text.isdecimal() or len(text) > 4):
+            messagebox.showerror("残数を保存できません", "0～9999の整数を入力してください。", parent=self.root)
+            return
+        self.config["claude_manual_resets"] = int(text) if text else None
+        self.persist()
+        self.claude_reset_value.configure(text=self.claude_reset_text())
+
+    def build_horizontal_tickets(self, cards):
+        tickets = tk.Frame(cards, bg=PANEL, padx=self.px(16), pady=0)
+        tickets.grid(row=0, column=2, sticky="nsew")
         ticket_row = tk.Frame(tickets, bg=PANEL)
         ticket_row.pack(fill="x")
-        self.label(ticket_row, "リセット", bg=PANEL, fg=MUTED, size=8).pack(side="left")
-        self.ticket_value = self.label(ticket_row, "—", bg=PANEL, size=14, bold=True)
+        self.label(ticket_row, "利用上限のリセット", bg=PANEL, fg=MUTED, size=11).pack(side="left")
+        self.ticket_value = self.label(ticket_row, "—", bg=PANEL, size=28, bold=True)
         self.ticket_value.pack(side="right")
-        self.expiry = self.label(tickets, "残数：未取得", bg=PANEL, fg=MUTED, size=7)
-        self.expiry.pack(anchor="w")
-        self.status = self.label(body, "接続を準備しています…", size=8, fg=MUTED,
-                                 wraplength=self.px(640), justify="left", anchor="w", height=1)
-        self.status.pack(fill="x", pady=0)
-        self.updated = self.label(body, "最終取得：—", size=7, fg=MUTED)
-        self.updated.pack(anchor="w", pady=0)
-        controls = tk.Frame(body, bg=BG)
-        controls.pack(fill="x", pady=0)
-        self.login_button = self.button(controls, "接続 / ログイン", self.connect)
-        self.login_button.configure(font=("Yu Gothic UI", 8), padx=self.px(6), pady=0)
+        self.label(tickets, "保有残数", bg=PANEL, fg=MUTED, size=10).pack(
+            anchor="w", pady=(self.px(6), 0))
+        self.expiry = self.label(tickets, "残数：未取得", bg=PANEL, fg=TEXT, size=10,
+                                 wraplength=self.px(310), justify="left", anchor="w")
+        self.expiry.pack(fill="x", pady=(self.px(3), 0))
+
+    def build_horizontal_footer(self, body):
+        footer = tk.Frame(body, bg=BG)
+        footer.pack(fill="x", pady=self.px(2))
+        controls = tk.Frame(footer, bg=BG)
+        controls.pack(side="right", padx=(self.px(12), 0))
+        self.provider_button(controls).pack(side="left", padx=(0, self.px(6)))
+        self.login_button = self.button(controls, "Claude連携" if self.is_claude else "接続 / ログイン", self.connect)
         self.login_button.pack(side="left")
-        btn_refresh = self.button(controls, "更新", self.refresh)
-        btn_refresh.configure(font=("Yu Gothic UI", 8), padx=self.px(6), pady=0)
-        btn_refresh.pack(side="right")
-        btn_url = self.button(controls, "使用状況 ↗", lambda: webbrowser.open(USAGE_URL))
-        btn_url.configure(font=("Yu Gothic UI", 8), padx=self.px(6), pady=0)
-        btn_url.pack(side="right", padx=self.px(4))
+        self.button(controls, "使用状況 ↗", self.open_usage_page).pack(
+            side="left", padx=self.px(6))
+        self.button(controls, "更新", self.refresh).pack(side="left")
+        self.button(controls, "⋯", self.popup_menu).pack(side="left", padx=(self.px(6), 0))
+        self.button(controls, "—", self.minimize).pack(side="left", padx=(self.px(5), 0))
+        details = tk.Frame(footer, bg=BG)
+        details.pack(side="left", fill="x", expand=True)
+        self.status = self.label(details, "接続を準備しています…", size=10, fg=MUTED,
+                                 wraplength=self.px(680), justify="left", anchor="w", height=2)
+        self.updated = self.label(details, "最終取得：—", size=9, fg=MUTED)
+        self.updated.pack(side="right", padx=(self.px(10), 0))
+        self.status.pack(side="left", fill="x", expand=True)
+        self.status.bind("<Configure>", lambda event: self.status.configure(wraplength=max(1, event.width)))
 
     def base_width(self):
         if self.config.get("layout", "vertical") == "vertical":
             return self.px(354)
-        return self.px(680)
+        return self.px(1080)
 
     def position(self):
         self.root.update_idletasks()
-        width = self.base_width()
-        height = self.root.winfo_reqheight()
-        user32 = ctypes.windll.user32
-        left, top = user32.GetSystemMetrics(76), user32.GetSystemMetrics(77)
-        vw, vh = user32.GetSystemMetrics(78), user32.GetSystemMetrics(79)
         x, y = self.config["x"], self.config["y"]
-        if self.config.get("layout") == "horizontal-bottom":
-            if not isinstance(x, int) or not isinstance(y, int):
-                x = self.root.winfo_screenwidth() - width - self.px(24)
-                y = top + vh - height - self.px(8)
-        else:
-            if not isinstance(x, int) or not isinstance(y, int):
-                x = self.root.winfo_screenwidth() - width - self.px(24)
-                y = self.px(40)
-        x = max(left, min(x, left + vw - width))
-        y = max(top, min(y, top + vh - height))
+        left, top, right, bottom = monitor_work_area(
+            x if isinstance(x, int) else 0,
+            y if isinstance(y, int) else self.root.winfo_y() if isinstance(x, int) else 0)
+        # Geometry is the client size; reserve room for the native title bar/borders.
+        frame_width, frame_height = window_frame_size(self.root)
+        width = min(self.base_width(), right - left - frame_width)
+        height = (self._outer.winfo_reqheight() if self.config.get("layout") == "vertical"
+                  else max(1, self.px(200) - frame_height))
+        window_width = width + frame_width
+        window_height = height + frame_height
+        if not isinstance(x, int):
+            x = right - window_width - self.px(24)
+        if not isinstance(y, int):
+            y = (bottom - window_height - self.px(8)
+                 if self.config.get("layout") == "horizontal-bottom" else top + self.px(40))
+        x = max(left, min(x, right - window_width))
+        y = max(top, min(y, bottom - window_height))
         self.root.geometry(f"{width}x{height}")
         self.move_window(x, y)
 
@@ -459,6 +556,16 @@ class Application:
             self.minimize()
 
     def connect(self):
+        if self.is_claude:
+            if messagebox.askyesno("Claude Code連携", "Windows版Claude CodeのstatusLineに利用枠の連携を設定しますか？\n既存のstatusLineは上書きしません。", parent=self.root):
+                settings = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude") / "settings.json"
+                try:
+                    claude_usage.enable_statusline(DATA_DIR, settings)
+                except (ValueError, OSError) as exc:
+                    messagebox.showerror("Claude Code連携", f"設定できませんでした。\n{exc}", parent=self.root)
+                else:
+                    messagebox.showinfo("Claude Code連携", "Claude Codeを再起動して利用すると、利用枠が反映されます。", parent=self.root)
+            return
         self.login_pending = True
         self.error = ""
         self.status.configure(text="通常のブラウザーで公式ログインを開いています…", fg=AMBER)
@@ -479,12 +586,13 @@ class Application:
             self.wake.set()
 
     def refresh(self):
+        self.claude_check = 0
         self.wake.set()
 
     def popup_menu(self, event=None):
         menu = tk.Menu(self.root, tearoff=False)
         menu.add_command(label="今すぐ更新", command=self.refresh)
-        menu.add_command(label="ChatGPTに接続 / 再ログイン", command=self.connect)
+        menu.add_command(label="Claude Code連携" if self.is_claude else "ChatGPTに接続 / 再ログイン", command=self.connect)
         menu.add_separator()
         self.topmost_var = tk.BooleanVar(value=self.config["topmost"])
         menu.add_checkbutton(label="常に最前面", variable=self.topmost_var, command=self.toggle_topmost)
@@ -534,12 +642,14 @@ class Application:
         self.wake.set()
 
     def change_layout(self):
-        self.config["layout"] = self.layout_var.get()
-        self.persist()
-        for widget in list(self._body.winfo_children()):
-            widget.destroy()
+        layout = self.layout_var.get()
+        if layout == self.config["layout"]:
+            return
+        self.config.update(layout=layout, y=None)
         self.build_ui()
         self.position()
+        self.config.update(x=self.root.winfo_x(), y=self.root.winfo_y())
+        self.persist()
 
     def start_tray(self):
         def action(name):
@@ -549,7 +659,7 @@ class Application:
             pystray.MenuItem("最小化（タスクバーに残す）", action("minimize")),
             pystray.MenuItem("通知領域に格納", action("hide_to_tray")),
             pystray.MenuItem("今すぐ更新", action("refresh")),
-            pystray.MenuItem("ChatGPTに接続", action("connect")),
+            pystray.MenuItem("表示中のサービスに接続", action("connect")),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem("終了", action("quit")),
         )
@@ -565,6 +675,9 @@ class Application:
         try:
             while not self.stop.is_set():
                 self.wake.clear()
+                if self.is_claude:
+                    self.wake.wait(self.config["interval"])
+                    continue
                 try:
                     self.client.start()
                     payload, details = self.client.fetch()
@@ -623,6 +736,10 @@ class Application:
                     self.persist()
             else:
                 self.error = value
+        if self.is_claude:
+            self.render_claude()
+            self.root.after(500, self.tick)
+            return
         snapshot = self.snapshot
         if snapshot:
             self.five.update(snapshot.five_hour)
@@ -659,6 +776,34 @@ class Application:
         elif self.login_open and self.client.login_in_progress:
             self.status.configure(text="通常のブラウザーでCodexへのログインを完了してください", fg=AMBER)
         self.root.after(500, self.tick)
+
+    def render_claude(self):
+        if time.monotonic() >= self.claude_check:
+            self.claude_check = time.monotonic() + self.config["interval"]
+            try:
+                self.claude_snapshot = claude_usage.read_usage(DATA_DIR)
+                self.claude_error = ""
+            except (OSError, ValueError):
+                self.claude_error = "Claudeの連携データを読み取れません"
+        snapshot = self.claude_snapshot
+        five = snapshot.five_hour if snapshot else None
+        weekly = snapshot.weekly if snapshot else None
+        self.five.update(five)
+        self.weekly.update(weekly)
+        old = snapshot and time.time() - snapshot.fetched_at > max(180, 2 * self.config["interval"])
+        message = self.claude_error or ("Claude Codeの利用枠（前回値）" if old else "Claude Codeの利用枠")
+        if not five and not weekly and not self.claude_error:
+            message = "Claude：利用枠は未取得。「Claude連携」から設定できます"
+        self.status.configure(text=message, fg=AMBER if old or self.claude_error else MUTED)
+        at = datetime.fromtimestamp(snapshot.fetched_at).strftime("%m/%d %H:%M:%S") if snapshot else "—"
+        self.updated.configure(text=f"最終受信：{at}")
+        if self.tray:
+            short = lambda w: f"{w.remaining:g}%" if w else "未取得"
+            title = f"Claude | 5時間 {short(five)} | 週間 {short(weekly)}"
+            if old or self.claude_error:
+                title = "[前回値] " + title
+            if self.tray.title != title:
+                self.tray.title = title
 
     def quit(self):
         if self.stop.is_set():
