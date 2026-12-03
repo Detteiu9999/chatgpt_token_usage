@@ -9,19 +9,30 @@ ChatGPTアカウントで利用するCodexの **5時間枠・1週間枠の残り
 ### Claudeの利用枠を表示する
 
 「Claudeへ」でClaude表示に切り替えます。「Codexへ」で戻れます。選択は次回起動にも引き継がれます。
-契約前は `—` と表示します。契約後はWindows版Claude Codeにサブスクリプションのアカウントでログインし、
-ウィジェットの「Claude連携」を押して、Claude Codeを再起動してください。Claude Codeの利用時に
-[statusLine](https://code.claude.com/docs/en/statusline)から提供される5時間枠・週間枠の残量と回復時刻を表示します。
-Claude Codeが利用枠を提供しない場合は未取得のままです。「更新」は最新のローカル受信値を読み直します。
+
+1. Claudeデスクトップアプリ、またはClaude Code（CLI）をインストールしておきます。
+2. ウィジェットの **「Claude連携」** を押します。Claude Code公式のログイン（`claude auth login`）が別ウィンドウで開きます。
+3. 開いたブラウザーで、Claudeのサブスクリプション（Pro / Max）のアカウントでログインします。
+4. 完了すると数秒で **5時間枠・週間枠の残り割合と回復時刻** を表示します。以後は自動で更新します。
+
+取得には、Claude Codeを会話なしのヘッドレスで起動し、SDKの制御要求 `get_usage`（`/usage` と同じデータ）を
+問い合わせます。モデルの呼び出しや会話履歴の保存は行わず、利用枠を消費しません。
+ログイン情報はClaude Code自身が保持し、本アプリは認証情報を読み取りません。
+Claude CodeはPATH上の `claude.exe`、`%USERPROFILE%\.local\bin\claude.exe`、Claudeデスクトップアプリ同梱のものの順に探します。
+デスクトップアプリ内のClaude Codeとは別にログインが必要です（デスクトップアプリのログイン状態は共有されません）。
+`get_usage` はClaude Code側で試験的とされているAPIのため、将来の更新で取得できなくなる可能性があります。
+Claudeの更新間隔は最短60秒です。
+
+ターミナル版Claude Codeを使う場合は、メニュー `⋯` →「ターミナル版のstatusLine連携を設定」で
+[statusLine](https://code.claude.com/docs/en/statusline)からの受信値も予備として使えます
+（保存先：`%LOCALAPPDATA%\CodexUsage\claude-usage.json`、保存するのは利用率と回復時刻だけ）。
+既存の独自statusLineは上書きしません。解除するには `~/.claude/settings.json` の `statusLine` 項目を削除してください。
+デスクトップアプリのCodeタブではstatusLineは実行されません。
 ブラウザーだけで利用する場合は「使用状況 ↗」でClaude公式の使用状況を確認できます。
 
 Claudeの「無料リセット権」は **手動記録** です。「編集」で確認した残数を登録・更新します。
 未登録は `—`、使い切った場合は `0 回` と表示し、空欄で記録を消去できます。
 この値はアプリの設定に保存され、5時間枠・週間枠が回復しても自動では変化しません。
-
-連携はユーザーの `~/.claude/settings.json`（`CLAUDE_CONFIG_DIR` 指定時はその配下）の `statusLine` を使います。
-既存の独自statusLineは上書きしません。解除するには本アプリが追加した `statusLine` 項目を削除してください。
-保存先は `%LOCALAPPDATA%\CodexUsage\claude-usage.json` で、保存するのは利用率と回復時刻だけです。
 
 ### Codexに接続する
 

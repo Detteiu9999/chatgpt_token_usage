@@ -74,13 +74,14 @@ def main():
             print(f"{layout}: {rect.right - rect.left}x{rect.bottom - rect.top}, "
                   f"position=({rect.left}, {rect.top}), values and text bounds OK")
         assert positions["horizontal"] < positions["horizontal-bottom"], positions
-        with patch('claude_usage.read_usage', return_value=None) as reader:
+        with patch.object(app, 'read_claude', return_value=60):
             app.switch_provider()
             app.render_claude()
             assert app.five.value.cget('text') == '—'
             with patch('app.simpledialog.askstring', return_value='0'):
                 app.edit_claude_resets()
-            reader.return_value = Usage(UsageWindow(15, None), UsageWindow(40, None),
+            app.claude_state = 'ok'
+            app.claude_snapshot = Usage(UsageWindow(15, None), UsageWindow(40, None),
                                         None, None, 'Claude', time.time())
             for layout in ('horizontal', 'vertical', 'horizontal-bottom'):
                 app.layout_var.set(layout)

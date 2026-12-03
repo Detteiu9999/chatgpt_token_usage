@@ -233,8 +233,9 @@ class Application:
         self.config = load_config()
         self.snapshot: Usage | None = None
         self.claude_snapshot = None
-        self.claude_check = 0
         self.claude_error = ""
+        self.claude_state = None  # None (not read yet), ok, login, missing, error
+        self.claude_login_until = 0
         self.error = ""
         self.tray = None
         self.hotkey = None
@@ -306,7 +307,6 @@ class Application:
 
     def switch_provider(self):
         self.config["provider"] = "codex" if self.is_claude else "claude"
-        self.claude_check = 0
         self.build_ui()
         self.position()
         self.persist()
@@ -557,14 +557,7 @@ class Application:
 
     def connect(self):
         if self.is_claude:
-            if messagebox.askyesno("Claude Code連携", "Windows版Claude CodeのstatusLineに利用枠の連携を設定しますか？\n既存のstatusLineは上書きしません。", parent=self.root):
-                settings = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude") / "settings.json"
-                try:
-                    claude_usage.enable_statusline(DATA_DIR, settings)
-                except (ValueError, OSError) as exc:
-                    messagebox.showerror("Claude Code連携", f"設定できませんでした。\n{exc}", parent=self.root)
-                else:
-                    messagebox.showinfo("Claude Code連携", "Claude Codeを再起動して利用すると、利用枠が反映されます。", parent=self.root)
+            self.connect_claude()
             return
         self.login_pending = True
         self.error = ""
@@ -573,6 +566,39 @@ class Application:
             self.login_thread = threading.Thread(target=self.open_login, name="login-window", daemon=True)
             self.login_thread.start()
         self.wake.set()
+
+    def connect_claude(self):
+        exe = claude_usage.find_cli()
+        if exe is None:
+            messagebox.showinfo("Claude連携", "Claude Codeが見つかりません。\nClaudeデスクトップアプリ、またはClaude Code（CLI）を"
+                                "インストールしてから、もう一度「Claude連携」を押してください。", parent=self.root)
+            return
+        if self.claude_state == "ok" and not messagebox.askyesno(
+                "Claude連携", "Claudeの利用枠は取得できています。\n別のアカウントで再ログインしますか？", parent=self.root):
+            return
+        if not messagebox.askyesno(
+                "Claude連携", "Claude Code公式のログインを開きます。\n表示されたウィンドウからブラウザーが開くので、"
+                "Claudeのサブスクリプションのアカウントでログインしてください。\n\n"
+                "本アプリは認証情報を読み取らず、Claude Codeに利用枠（/usage）だけを問い合わせます。", parent=self.root):
+            return
+        try:
+            claude_usage.open_login(exe)
+        except OSError as exc:
+            logging.warning("Claude login failed: %s", type(exc).__name__)
+            messagebox.showerror("Claude連携", "Claude Codeのログインを開始できませんでした。", parent=self.root)
+            return
+        self.claude_login_until = time.monotonic() + 600
+        self.wake.set()
+
+    def setup_statusline(self):
+        settings = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude") / "settings.json"
+        try:
+            claude_usage.enable_statusline(DATA_DIR, settings)
+        except (ValueError, OSError) as exc:
+            messagebox.showerror("statusLine連携", f"設定できませんでした。\n{exc}", parent=self.root)
+        else:
+            messagebox.showinfo("statusLine連携", "ターミナル版Claude Codeの利用時にも利用枠を受信します。\n"
+                                "（通常は「Claude連携」のログインだけで取得できます）", parent=self.root)
 
     def open_login(self):
         try:
@@ -586,13 +612,14 @@ class Application:
             self.wake.set()
 
     def refresh(self):
-        self.claude_check = 0
         self.wake.set()
 
     def popup_menu(self, event=None):
         menu = tk.Menu(self.root, tearoff=False)
         menu.add_command(label="今すぐ更新", command=self.refresh)
-        menu.add_command(label="Claude Code連携" if self.is_claude else "ChatGPTに接続 / 再ログイン", command=self.connect)
+        menu.add_command(label="Claude Codeにログイン" if self.is_claude else "ChatGPTに接続 / 再ログイン", command=self.connect)
+        if self.is_claude:
+            menu.add_command(label="ターミナル版のstatusLine連携を設定", command=self.setup_statusline)
         menu.add_separator()
         self.topmost_var = tk.BooleanVar(value=self.config["topmost"])
         menu.add_checkbutton(label="常に最前面", variable=self.topmost_var, command=self.toggle_topmost)
@@ -676,7 +703,9 @@ class Application:
             while not self.stop.is_set():
                 self.wake.clear()
                 if self.is_claude:
-                    self.wake.wait(self.config["interval"])
+                    delay = self.read_claude()
+                    if not self.stop.is_set():
+                        self.wake.wait(delay)
                     continue
                 try:
                     self.client.start()
@@ -699,6 +728,33 @@ class Application:
                     self.wake.wait(delay)
         finally:
             self.client.close()
+
+    def read_claude(self):
+        """Worker thread: ask Claude Code for the plan usage. Returns the delay until the next read."""
+        waiting_login = time.monotonic() < self.claude_login_until
+        try:
+            self.messages.put(("claude", claude_usage.fetch_usage()))
+            self.claude_login_until = 0
+            return max(60, self.config["interval"])
+        except claude_usage.NotLoggedIn:
+            state, message = "login", "Claude：未ログイン。「Claude連携」からClaude Codeにログインしてください"
+        except FileNotFoundError:
+            state, message = "missing", "Claude Codeが見つかりません。Claudeデスクトップアプリ等をインストールしてください"
+        except Exception as exc:
+            # Do not log replies: they can contain account data.
+            logging.warning("Claude usage read failed: %s", type(exc).__name__)
+            state, message = "error", "Claudeの利用枠を取得できません。自動で再試行します"
+        try:
+            fallback = claude_usage.read_usage(DATA_DIR)
+        except (OSError, ValueError):
+            fallback = None
+        if fallback and (fallback.five_hour or fallback.weekly) and time.time() - fallback.fetched_at < 6 * 3600:
+            self.messages.put(("claude", fallback))
+        else:
+            self.messages.put(("claude_error", (state, message)))
+        if waiting_login:
+            return 5
+        return 600 if state == "missing" else max(60, self.config["interval"])
 
     def tick(self):
         if self.stop.is_set():
@@ -728,6 +784,11 @@ class Application:
                 self.login_pending = False
                 self.login_open = False
                 self.error = value
+            elif kind == "claude":
+                self.claude_snapshot = value
+                self.claude_state, self.claude_error = "ok", ""
+            elif kind == "claude_error":
+                self.claude_state, self.claude_error = value
             elif kind == "usage":
                 self.snapshot = value
                 self.error = ""
@@ -778,29 +839,36 @@ class Application:
         self.root.after(500, self.tick)
 
     def render_claude(self):
-        if time.monotonic() >= self.claude_check:
-            self.claude_check = time.monotonic() + self.config["interval"]
-            try:
-                self.claude_snapshot = claude_usage.read_usage(DATA_DIR)
-                self.claude_error = ""
-            except (OSError, ValueError):
-                self.claude_error = "Claudeの連携データを読み取れません"
         snapshot = self.claude_snapshot
         five = snapshot.five_hour if snapshot else None
         weekly = snapshot.weekly if snapshot else None
         self.five.update(five)
         self.weekly.update(weekly)
-        old = snapshot and time.time() - snapshot.fetched_at > max(180, 2 * self.config["interval"])
-        message = self.claude_error or ("Claude Codeの利用枠（前回値）" if old else "Claude Codeの利用枠")
-        if not five and not weekly and not self.claude_error:
-            message = "Claude：利用枠は未取得。「Claude連携」から設定できます"
-        self.status.configure(text=message, fg=AMBER if old or self.claude_error else MUTED)
-        at = datetime.fromtimestamp(snapshot.fetched_at).strftime("%m/%d %H:%M:%S") if snapshot else "—"
-        self.updated.configure(text=f"最終受信：{at}")
+        interval = max(60, self.config["interval"])
+        old = bool(snapshot) and (self.claude_state != "ok"
+                                  or time.time() - snapshot.fetched_at > max(180, 2 * interval))
+        if time.monotonic() < self.claude_login_until and self.claude_state != "ok":
+            message, color = "表示されたClaude Codeのウィンドウ・ブラウザーでログインを完了してください", AMBER
+        elif self.claude_state is None:
+            message, color = "Claudeの利用枠を取得しています…", MUTED
+        elif self.claude_error:
+            message, color = self.claude_error + ("（前回値）" if snapshot else ""), AMBER
+        elif old:
+            message, color = "更新が遅れています。前回の取得値です", AMBER
+        else:
+            plan = f"  {snapshot.plan.upper()}" if snapshot and snapshot.plan else ""
+            message, color = f"● 接続済み{plan}  ·  {interval}秒ごとに更新", GREEN
+        self.status.configure(text=message, fg=color)
+        if snapshot:
+            age = max(0, int(time.time() - snapshot.fetched_at))
+            at = datetime.fromtimestamp(snapshot.fetched_at).strftime("%m/%d %H:%M:%S")
+            self.updated.configure(text=f"最終取得 {at}  ·  {age}秒前")
+        else:
+            self.updated.configure(text="最終取得：—")
         if self.tray:
             short = lambda w: f"{w.remaining:g}%" if w else "未取得"
             title = f"Claude | 5時間 {short(five)} | 週間 {short(weekly)}"
-            if old or self.claude_error:
+            if old:
                 title = "[前回値] " + title
             if self.tray.title != title:
                 self.tray.title = title
