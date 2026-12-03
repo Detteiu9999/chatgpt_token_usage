@@ -61,6 +61,22 @@ class LayoutTests(unittest.TestCase):
         self.assertEqual(app.config, {"layout": "horizontal-bottom", "x": 120, "y": 713})
         app.persist.assert_called_once()
 
+    def test_switching_provider_keeps_window_where_it_is(self):
+        # Moved by the native title bar: the saved position is stale, the window's is current.
+        app = self.make_app("vertical", x=10, y=20)
+        app.config["provider"] = "codex"
+        app.root.state.return_value = "normal"
+        app.root.winfo_x.return_value = 640
+        app.root.winfo_y.return_value = 300
+        app.build_ui = Mock()
+        app.position = Mock(side_effect=lambda: self.assertEqual((app.config["x"], app.config["y"]), (640, 300)))
+        app.persist = Mock()
+        app.wake_all = Mock()
+        app.tray = None
+        app.switch_provider()
+        app.position.assert_called_once()
+        self.assertEqual(app.config["provider"], "claude")
+
 
 if __name__ == "__main__":
     unittest.main()

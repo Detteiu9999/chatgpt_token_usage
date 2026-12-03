@@ -233,6 +233,8 @@ class Application:
                          self.config.get("provider", "codex"), lambda _: self.switch_provider())
 
     def switch_provider(self):
+        # The window may have been moved by its native title bar, which saves nothing: keep it there.
+        self.remember_position()
         self.config["provider"] = "codex" if self.is_claude else "claude"
         self.build_ui()
         self.position()
