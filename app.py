@@ -236,6 +236,7 @@ class Application:
         self.claude_error = ""
         self.claude_state = None  # None (not read yet), ok, login, missing, error
         self.claude_login_until = 0
+        self.claude_resets = None  # claude_usage.ResetStatus from the server, if it sent one
         self.error = ""
         self.tray = None
         self.hotkey = None
@@ -408,12 +409,35 @@ class Application:
         self.claude_reset_value.pack(side="right")
         details = tk.Frame(panel, bg=PANEL)
         details.pack(fill="x")
-        self.label(details, "残数（手動記録）", bg=PANEL, fg=MUTED, size=10).pack(side="left")
+        self.claude_reset_detail = self.label(details, self.claude_reset_detail_text(), bg=PANEL, fg=MUTED, size=10)
+        self.claude_reset_detail.pack(side="left")
         self.button(details, "編集", self.edit_claude_resets).pack(side="right")
 
+    @property
+    def claude_auto_resets(self):
+        status = self.claude_resets
+        return status if status is not None and status.eligible and status.resets_left is not None else None
+
     def claude_reset_text(self):
-        n = self.config.get("claude_manual_resets")
+        status = self.claude_auto_resets
+        n = status.resets_left if status else self.config.get("claude_manual_resets")
         return "—" if n is None else f"{n} 回"
+
+    def claude_reset_detail_text(self):
+        status = self.claude_auto_resets
+        if status is None:
+            return "残数（手動記録）"
+        stamp = lambda t: datetime.fromtimestamp(t).strftime("%m/%d %H:%M")
+        if status.cooldown_until and status.cooldown_until > time.time():
+            return f"自動取得 · 次に使える {stamp(status.cooldown_until)}"
+        if status.next_expiry:
+            return f"自動取得 · 期限 {stamp(status.next_expiry)}"
+        return "自動取得"
+
+    def update_claude_resets(self):
+        if hasattr(self, "claude_reset_value"):
+            self.claude_reset_value.configure(text=self.claude_reset_text())
+            self.claude_reset_detail.configure(text=self.claude_reset_detail_text())
 
     def edit_claude_resets(self):
         current = self.config.get("claude_manual_resets")
@@ -427,7 +451,10 @@ class Application:
             return
         self.config["claude_manual_resets"] = int(text) if text else None
         self.persist()
-        self.claude_reset_value.configure(text=self.claude_reset_text())
+        self.update_claude_resets()
+        if self.claude_auto_resets:
+            messagebox.showinfo("Claudeの無料リセット権", "現在は自動取得した残数を表示しています。\n"
+                                "手動記録は自動取得できないときに表示します。", parent=self.root)
 
     def build_horizontal_tickets(self, cards):
         tickets = tk.Frame(cards, bg=PANEL, padx=self.px(16), pady=0)
@@ -735,6 +762,12 @@ class Application:
         try:
             self.messages.put(("claude", claude_usage.fetch_usage()))
             self.claude_login_until = 0
+            try:
+                self.messages.put(("claude_resets", claude_usage.fetch_reset_status()))
+            except Exception as exc:
+                # Never log the request or reply: they carry the token and account data.
+                logging.info("Claude reset status unavailable: %s", type(exc).__name__)
+                self.messages.put(("claude_resets", None))
             return max(60, self.config["interval"])
         except claude_usage.NotLoggedIn:
             state, message = "login", "Claude：未ログイン。「Claude連携」からClaude Codeにログインしてください"
@@ -787,6 +820,9 @@ class Application:
             elif kind == "claude":
                 self.claude_snapshot = value
                 self.claude_state, self.claude_error = "ok", ""
+            elif kind == "claude_resets":
+                self.claude_resets = value
+                self.update_claude_resets()
             elif kind == "claude_error":
                 self.claude_state, self.claude_error = value
             elif kind == "usage":

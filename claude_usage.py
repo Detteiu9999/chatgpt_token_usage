@@ -5,6 +5,7 @@ Primary source: run Claude Code headless with the SDK control request ``get_usag
 Fallback: the values a Claude Code statusLine command saved (only works in the terminal CLI).
 """
 
+from dataclasses import dataclass
 from datetime import datetime
 import json
 import os
@@ -15,6 +16,8 @@ import subprocess
 import tempfile
 import threading
 import time
+import urllib.error
+import urllib.request
 
 from usage import Usage, UsageWindow, number
 
@@ -186,3 +189,77 @@ def open_login(exe=None):
         raise FileNotFoundError("Claude Codeが見つかりません")
     subprocess.Popen([str(exe), "auth", "login", "--claudeai"], env=cli_env(),
                      cwd=str(Path.home()), creationflags=subprocess.CREATE_NEW_CONSOLE)
+
+
+# --- Limit-reset grants ("cedar_ember" block of the claude.ai usage endpoint) -------------------
+# The only data source for reset counts. The access token Claude Code saved is read just for this
+# request, kept in memory only, and never logged or stored. The app identifies itself honestly;
+# today the server answers eligible=false (reason "surface") to clients other than Claude Code,
+# in which case the manually recorded count is shown instead. Nothing here ever claims a reset.
+
+RESET_URL = "https://api.anthropic.com/api/oauth/usage?cedar_ember=1&skip_spend=1"
+USER_AGENT = "CodexUsage-widget/1.0"
+
+
+@dataclass(frozen=True)
+class ResetStatus:
+    eligible: bool
+    reason: str | None
+    resets_left: int | None
+    next_expiry: float | None
+    cooldown_until: float | None
+
+
+def credentials_file():
+    return Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude") / ".credentials.json"
+
+
+def _access_token():
+    try:
+        data = json.loads(credentials_file().read_text(encoding="utf-8-sig"))
+    except FileNotFoundError:
+        raise NotLoggedIn() from None
+    token = data.get("claudeAiOauth", {}).get("accessToken") if isinstance(data, dict) else None
+    if not isinstance(token, str) or not token:
+        raise NotLoggedIn()
+    return token
+
+
+def parse_reset_status(block, now=None):
+    """Return None when the server sent no status block."""
+    if not isinstance(block, dict) or not isinstance(block.get("eligible"), bool):
+        return None
+    now = time.time() if now is None else now
+    reason = block.get("ineligible_reason")
+    reason = reason if isinstance(reason, str) else None
+    cooldown = _timestamp(block.get("cooldown_until"))
+    if not block["eligible"]:
+        return ResetStatus(False, reason, None, None, cooldown)
+    left, expiries = 0, []
+    for grant in block.get("grants") or []:
+        if not isinstance(grant, dict) or grant.get("paused") is True:
+            continue
+        n = number(grant.get("resets_left"))
+        if n is None or n < 0 or not n.is_integer():
+            continue
+        ends = _timestamp(grant.get("ends_at"))
+        if ends is not None and ends <= now:
+            continue
+        left += int(n)
+        if n > 0 and ends is not None:
+            expiries.append(ends)
+    return ResetStatus(True, reason, left, min(expiries, default=None), cooldown)
+
+
+def fetch_reset_status(timeout=20):
+    request = urllib.request.Request(RESET_URL, headers={
+        "Authorization": f"Bearer {_access_token()}", "anthropic-beta": "oauth-2025-04-20",
+        "Content-Type": "application/json", "User-Agent": USER_AGENT})
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            payload = json.load(response)
+    except urllib.error.HTTPError as exc:
+        if exc.code in (401, 403):
+            raise NotLoggedIn() from None
+        raise
+    return parse_reset_status(payload.get("cedar_ember") if isinstance(payload, dict) else None)

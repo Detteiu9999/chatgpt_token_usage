@@ -130,9 +130,10 @@ class ReadClaudeTests(unittest.TestCase):
     def test_success_and_login_polling(self):
         app = self.make_app()
         usage = claude_usage.parse_cli_usage(SAMPLE)
-        with patch("claude_usage.fetch_usage", return_value=usage):
+        with patch("claude_usage.fetch_usage", return_value=usage),                 patch("claude_usage.fetch_reset_status", return_value=None):
             self.assertEqual(app.read_claude(), 60)
         self.assertEqual(app.messages.get_nowait(), ("claude", usage))
+        self.assertEqual(app.messages.get_nowait(), ("claude_resets", None))
         app.claude_login_until = time.monotonic() + 60
         with patch("claude_usage.fetch_usage", side_effect=claude_usage.NotLoggedIn), \
                 patch("claude_usage.read_usage", return_value=None):
@@ -147,3 +148,63 @@ class ReadClaudeTests(unittest.TestCase):
                 patch("claude_usage.read_usage", return_value=saved):
             app.read_claude()
         self.assertEqual(app.messages.get_nowait(), ("claude", saved))
+
+
+class ResetStatusTests(unittest.TestCase):
+    GRANTS = {"eligible": True, "ineligible_reason": None, "cooldown_until": "2026-12-05T00:00:00Z", "grants": [
+        {"id": "a", "resets_left": 1, "ends_at": "2026-12-20T00:00:00Z", "paused": False},
+        {"id": "b", "resets_left": 2, "ends_at": None},
+        {"id": "c", "resets_left": 5, "ends_at": "2026-12-01T00:00:00Z"},  # expired
+        {"id": "d", "resets_left": 4, "paused": True},
+        {"id": "e", "resets_left": "x"},
+    ]}
+
+    def test_counts_usable_grants(self):
+        now = datetime(2026, 12, 3, tzinfo=timezone.utc).timestamp()
+        status = claude_usage.parse_reset_status(self.GRANTS, now=now)
+        self.assertTrue(status.eligible)
+        self.assertEqual(status.resets_left, 3)
+        self.assertEqual(status.next_expiry, datetime(2026, 12, 20, tzinfo=timezone.utc).timestamp())
+        self.assertEqual(status.cooldown_until, datetime(2026, 12, 5, tzinfo=timezone.utc).timestamp())
+
+    def test_ineligible_and_missing_blocks_stay_unknown(self):
+        status = claude_usage.parse_reset_status({"eligible": False, "ineligible_reason": "surface", "grants": []})
+        self.assertEqual((status.eligible, status.reason, status.resets_left), (False, "surface", None))
+        self.assertIsNone(claude_usage.parse_reset_status(None))
+        self.assertIsNone(claude_usage.parse_reset_status({"grants": []}))
+
+    def test_token_is_read_only_from_claude_code_credentials(self):
+        with tempfile.TemporaryDirectory() as temp:
+            with patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": temp}):
+                with self.assertRaises(claude_usage.NotLoggedIn):
+                    claude_usage.fetch_reset_status()
+                Path(temp, ".credentials.json").write_text(json.dumps({"claudeAiOauth": {"accessToken": "tok"}}))
+                reply = io.BytesIO(json.dumps({"cedar_ember": self.GRANTS}).encode())
+                with patch("claude_usage.urllib.request.urlopen", return_value=reply) as urlopen:
+                    status = claude_usage.fetch_reset_status()
+        request = urlopen.call_args[0][0]
+        self.assertEqual(request.get_header("Authorization"), "Bearer tok")
+        self.assertEqual(request.get_header("User-agent"), claude_usage.USER_AGENT)
+        self.assertEqual(request.get_method(), "GET")
+        self.assertIn("cedar_ember=1", request.full_url)
+        self.assertEqual(status.resets_left, 3)
+
+    def test_widget_prefers_auto_count_and_falls_back_to_manual(self):
+        from app import Application
+        app = Application.__new__(Application)
+        app.config = {"claude_manual_resets": 2}
+        app.claude_resets = claude_usage.ResetStatus(False, "surface", None, None, None)
+        self.assertEqual((app.claude_reset_text(), app.claude_reset_detail_text()), ("2 回", "残数（手動記録）"))
+        app.claude_resets = claude_usage.ResetStatus(True, None, 0, None, None)
+        self.assertEqual((app.claude_reset_text(), app.claude_reset_detail_text()), ("0 回", "自動取得"))
+        app.claude_resets = claude_usage.ResetStatus(True, None, 1, time.time() + 3600, None)
+        self.assertTrue(app.claude_reset_detail_text().startswith("自動取得 · 期限 "))
+
+    def test_reset_failure_does_not_hide_usage(self):
+        app = ReadClaudeTests.make_app(self)
+        usage = claude_usage.parse_cli_usage(SAMPLE)
+        with patch("claude_usage.fetch_usage", return_value=usage), \
+                patch("claude_usage.fetch_reset_status", side_effect=OSError):
+            app.read_claude()
+        self.assertEqual(app.messages.get_nowait(), ("claude", usage))
+        self.assertEqual(app.messages.get_nowait(), ("claude_resets", None))
