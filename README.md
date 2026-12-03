@@ -21,7 +21,8 @@ ChatGPTアカウントで利用するCodexの **5時間枠・1週間枠の残り
 Claude CodeはPATH上の `claude.exe`、`%USERPROFILE%\.local\bin\claude.exe`、Claudeデスクトップアプリ同梱のものの順に探します。
 デスクトップアプリ内のClaude Codeとは別にログインが必要です（デスクトップアプリのログイン状態は共有されません）。
 `get_usage` はClaude Code側で試験的とされているAPIのため、将来の更新で取得できなくなる可能性があります。
-Claudeの更新間隔は最短60秒です。
+Claudeの更新間隔は最短120秒、リセット権は30分ごとです。頻繁に問い合わせるとclaude.aiが一時的に
+応答を制限（HTTP 429）するため、取得に失敗したときは2分・4分・8分・15分と間隔を広げて再試行します。
 
 ターミナル版Claude Codeを使う場合は、メニュー `⋯` →「ターミナル版のstatusLine連携を設定」で
 [statusLine](https://code.claude.com/docs/en/statusline)からの受信値も予備として使えます

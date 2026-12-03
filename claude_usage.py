@@ -159,8 +159,10 @@ def parse_cli_usage(response, now=None):
     if not isinstance(response, dict):
         raise ValueError("Invalid Claude usage")
     limits = response.get("rate_limits")
-    if not response.get("rate_limits_available") or not isinstance(limits, dict):
+    if not response.get("rate_limits_available"):
         raise NotLoggedIn()
+    if not isinstance(limits, dict):  # logged in, but the usage endpoint did not answer this time
+        raise ValueError("Claudeの利用枠を一時的に取得できませんでした")
 
     def window(key):
         item = limits.get(key)

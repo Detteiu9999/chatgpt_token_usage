@@ -81,11 +81,12 @@ class ClaudeCliTests(unittest.TestCase):
         self.assertIsNone(usage.five_hour)
         self.assertIsNone(usage.weekly)
 
-    def test_not_logged_in(self):
-        for response in ({"rate_limits_available": False, "rate_limits": None},
-                         {"rate_limits_available": True, "rate_limits": None}):
-            with self.assertRaises(claude_usage.NotLoggedIn):
-                claude_usage.parse_cli_usage(response)
+    def test_not_logged_in_vs_temporary_gap(self):
+        with self.assertRaises(claude_usage.NotLoggedIn):
+            claude_usage.parse_cli_usage({"rate_limits_available": False, "rate_limits": None})
+        with self.assertRaises(ValueError) as caught:
+            claude_usage.parse_cli_usage({"rate_limits_available": True, "rate_limits": None})
+        self.assertNotIsInstance(caught.exception, claude_usage.NotLoggedIn)
 
     def test_query_sends_control_requests_and_reads_usage_reply(self):
         fake = FakeProcess([
@@ -125,13 +126,15 @@ class ReadClaudeTests(unittest.TestCase):
         app.config = {"interval": 30}
         app.messages = queue.Queue()
         app.claude_login_until = 0
+        app.claude_failures = 0
+        app.claude_reset_due = 0
         return app
 
     def test_success_and_login_polling(self):
         app = self.make_app()
         usage = claude_usage.parse_cli_usage(SAMPLE)
         with patch("claude_usage.fetch_usage", return_value=usage),                 patch("claude_usage.fetch_reset_status", return_value=None):
-            self.assertEqual(app.read_claude(), 60)
+            self.assertEqual(app.read_claude(), 120)
         self.assertEqual(app.messages.get_nowait(), ("claude", usage))
         self.assertEqual(app.messages.get_nowait(), ("claude_resets", None))
         app.claude_login_until = time.monotonic() + 60
@@ -207,4 +210,20 @@ class ResetStatusTests(unittest.TestCase):
                 patch("claude_usage.fetch_reset_status", side_effect=OSError):
             app.read_claude()
         self.assertEqual(app.messages.get_nowait(), ("claude", usage))
-        self.assertEqual(app.messages.get_nowait(), ("claude_resets", None))
+        self.assertTrue(app.messages.empty())  # the last reset answer stays on screen
+
+    def test_reset_status_is_read_at_most_every_30_minutes(self):
+        app = ReadClaudeTests.make_app(self)
+        usage = claude_usage.parse_cli_usage(SAMPLE)
+        with patch("claude_usage.fetch_usage", return_value=usage), \
+                patch("claude_usage.fetch_reset_status", return_value=None) as resets:
+            app.read_claude()
+            app.read_claude()
+        self.assertEqual(resets.call_count, 1)
+
+    def test_errors_back_off(self):
+        app = ReadClaudeTests.make_app(self)
+        with patch("claude_usage.fetch_usage", side_effect=ValueError), \
+                patch("claude_usage.read_usage", return_value=None):
+            delays = [app.read_claude() for _ in range(5)]
+        self.assertEqual(delays, [120, 240, 480, 900, 900])

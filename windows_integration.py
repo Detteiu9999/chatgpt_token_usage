@@ -96,3 +96,20 @@ class RestoreHotkey:
         if self.thread_id and self.thread.is_alive():
             self.user32.PostThreadMessageW(self.thread_id, 0x0012, 0, 0)
             self.thread.join(timeout=2)
+
+
+def dark_title_bar(hwnd, caption, text):
+    """Windows 11: tint the native title bar to match the widget. Ignored on older Windows."""
+    def colorref(color):
+        r, g, b = (int(color.lstrip("#")[i:i + 2], 16) for i in (0, 2, 4))
+        return wintypes.DWORD(r | g << 8 | b << 16)
+    try:
+        dwm = ctypes.WinDLL("dwmapi")
+    except OSError:
+        return
+    dwm.DwmSetWindowAttribute.argtypes = [wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD]
+    for attribute, value in ((20, wintypes.BOOL(True)),     # DWMWA_USE_IMMERSIVE_DARK_MODE
+                             (35, colorref(caption)),      # DWMWA_CAPTION_COLOR
+                             (34, colorref(caption)),      # DWMWA_BORDER_COLOR
+                             (36, colorref(text))):        # DWMWA_TEXT_COLOR
+        dwm.DwmSetWindowAttribute(hwnd, attribute, ctypes.byref(value), ctypes.sizeof(value))
